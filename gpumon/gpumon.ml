@@ -240,9 +240,9 @@ let () =
   let rec rrdd_loop () =
     try
       let interface = get_nvml_or_wait_forever () in
-      let shared_page_count = get_gpus interface |> List.length in
       (* Share one page per GPU - this is plenty for the six
          datasources per GPU which we currently report. *)
+      let shared_page_count = Dss.page_count interface in
       let dss_f () =
         let interface = get_nvml_or_wait_forever () in
         let gpus = get_gpus interface in
