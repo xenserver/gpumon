@@ -1,4 +1,5 @@
 (library
  (name gpumon_lib)
  (wrapped false)
- (libraries nvml_stubs xapi-log rresult xapi-stdext-unix))
+ (libraries nvml_stubs xapi-idl.rrd xapi-log xapi-rrd rresult
+   xapi-stdext-unix))
