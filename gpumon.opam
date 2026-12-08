@@ -10,6 +10,8 @@ depends: [
   "rresult"
   "rrdd-plugin"
   "xapi-idl"
+  "xapi-log"
+  "xapi-rrd"
   "xapi-stdext-pervasives"
   "xapi-stdext-unix"
 ]

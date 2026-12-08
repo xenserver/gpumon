@@ -161,161 +161,14 @@ let load_config () =
       Process.D.warn "Using default config" ;
       default_config
 
-type gpu = {
-    device: Nvml.device
-  ; bus_id: string
-  ; bus_id_escaped: string
-  ; memory_metrics: Gpumon_config.memory_metric list
-  ; utilisation_metrics: Gpumon_config.utilisation_metric list
-  ; other_metrics: Gpumon_config.other_metric list
-}
-
-(* Adding colons to datasource names confuses RRD parsers, so replace all
- * colons with "/" *)
-let escape_bus_id bus_id = String.concat "/" (String.split_on_char ':' bus_id)
+module Dss = Gpumon_dss.Make (Nvml)
 
 (** Get the list of devices recognised by NVML. *)
 let get_gpus interface =
   let config = load_config () in
-  let device_count = Nvml.device_get_count interface in
-  let rec make_gpu_list acc index =
-    if index >= 0 then
-      let device = Nvml.device_get_handle_by_index interface index in
-      let pci_info = Nvml.device_get_pci_info interface device in
-      match get_required_metrics config pci_info with
-      | Some (memory_metrics, other_metrics, utilisation_metrics) ->
-          Nvml.device_set_persistence_mode interface device Nvml.Enabled ;
-          let bus_id = String.lowercase_ascii pci_info.Nvml.bus_id in
-          let gpu =
-            {
-              device
-            ; bus_id
-            ; bus_id_escaped= escape_bus_id bus_id
-            ; memory_metrics
-            ; other_metrics
-            ; utilisation_metrics
-            }
-          in
-          make_gpu_list (gpu :: acc) (index - 1)
-      | None ->
-          make_gpu_list acc (index - 1)
-    else
-      acc
-  in
-  make_gpu_list [] (device_count - 1)
+  Dss.get_gpus ~required_metrics:(get_required_metrics config) interface
 
-(** Generate datasources for one GPU. *)
-let generate_gpu_dss interface gpu =
-  let memory_dss =
-    match gpu.memory_metrics with
-    | [] ->
-        []
-    | metrics ->
-        let memory_info = Nvml.device_get_memory_info interface gpu.device in
-        List.map
-          (function
-            | Gpumon_config.Free ->
-                ( Rrd.Host
-                , Ds.ds_make
-                    ~name:("gpu_memory_free_" ^ gpu.bus_id_escaped)
-                    ~description:"Unallocated framebuffer memory"
-                    ~value:(Rrd.VT_Int64 memory_info.Nvml.free) ~ty:Rrd.Gauge
-                    ~default:false ~units:"B" ()
-                )
-            | Gpumon_config.Used ->
-                ( Rrd.Host
-                , Ds.ds_make
-                    ~name:("gpu_memory_used_" ^ gpu.bus_id_escaped)
-                    ~description:"Allocated framebuffer memory"
-                    ~value:(Rrd.VT_Int64 memory_info.Nvml.used) ~ty:Rrd.Gauge
-                    ~default:false ~units:"B" ()
-                )
-            )
-          metrics
-  in
-  let other_dss =
-    List.map
-      (function
-        | Gpumon_config.PowerUsage ->
-            let power_usage =
-              Nvml.device_get_power_usage interface gpu.device
-            in
-            ( Rrd.Host
-            , Ds.ds_make
-                ~name:("gpu_power_usage_" ^ gpu.bus_id_escaped)
-                ~description:"Power usage of this GPU"
-                ~value:(Rrd.VT_Int64 (Int64.of_int power_usage))
-                ~ty:Rrd.Gauge ~default:false ~units:"mW" ()
-            )
-        | Gpumon_config.Temperature ->
-            let temperature =
-              Nvml.device_get_temperature interface gpu.device
-            in
-            ( Rrd.Host
-            , Ds.ds_make
-                ~name:("gpu_temperature_" ^ gpu.bus_id_escaped)
-                ~description:"Temperature of this GPU"
-                ~value:(Rrd.VT_Int64 (Int64.of_int temperature))
-                ~ty:Rrd.Gauge ~default:false ~units:"°C" ()
-            )
-        )
-      gpu.other_metrics
-  in
-  let utilisation_dss =
-    match gpu.utilisation_metrics with
-    | [] ->
-        []
-    | metrics ->
-        let utilization =
-          Nvml.device_get_utilization_rates interface gpu.device
-        in
-        List.map
-          (function
-            | Gpumon_config.Compute ->
-                ( Rrd.Host
-                , Ds.ds_make
-                    ~name:("gpu_utilisation_compute_" ^ gpu.bus_id_escaped)
-                    ~description:
-                      ("Proportion of time over the past sample period during"
-                      ^ " which one or more kernels was executing on this GPU"
-                      )
-                    ~value:
-                      (Rrd.VT_Float (float_of_int utilization.Nvml.gpu /. 100.0))
-                    ~ty:Rrd.Gauge ~default:false ~min:0.0 ~max:1.0
-                    ~units:"(fraction)" ()
-                )
-            | Gpumon_config.MemoryIO ->
-                ( Rrd.Host
-                , Ds.ds_make
-                    ~name:("gpu_utilisation_memory_io_" ^ gpu.bus_id_escaped)
-                    ~description:
-                      ("Proportion of time over the past sample period during"
-                      ^ " which global (device) memory was being read or \
-                         written on this GPU"
-                      )
-                    ~value:
-                      (Rrd.VT_Float
-                         (float_of_int utilization.Nvml.memory /. 100.0)
-                      )
-                    ~ty:Rrd.Gauge ~default:false ~min:0.0 ~max:1.0
-                    ~units:"(fraction)" ()
-                )
-            )
-          metrics
-  in
-  List.fold_left
-    (fun acc metrics -> List.rev_append metrics acc)
-    []
-    [memory_dss; other_dss; utilisation_dss]
-
-(** Generate datasources for all GPUs. *)
-let generate_all_gpu_dss interface gpus =
-  List.fold_left
-    (fun acc gpu ->
-      let dss = generate_gpu_dss interface gpu in
-      List.rev_append dss acc
-    )
-    [] gpus
+let generate_all_gpu_dss = Dss.generate_all_gpu_dss
 
 let start server =
   let (_ : Thread.t) =
@@ -387,9 +240,9 @@ let () =
   let rec rrdd_loop () =
     try
       let interface = get_nvml_or_wait_forever () in
-      let shared_page_count = get_gpus interface |> List.length in
       (* Share one page per GPU - this is plenty for the six
          datasources per GPU which we currently report. *)
+      let shared_page_count = Dss.page_count interface in
       let dss_f () =
         let interface = get_nvml_or_wait_forever () in
         let gpus = get_gpus interface in

@@ -1,0 +1,4 @@
+(test
+ (name test_dss)
+ (package gpumon)
+ (libraries gpumon_lib oUnit xapi-idl.rrd xapi-rrd))
